@@ -13,10 +13,10 @@ What sets it apart is that **the store limits its own memory**. It is built to r
 
 ## Status
 
-All seven steps of the original design are built and tested: the file format, reads and writes, cursors, delete with merge, page reuse, the memory budget, and crash tests with fuzzing. The suite has 168 tests (187 in the build with the crash sweeps) and passes on macOS arm64 and on Linux arm64 and amd64.
+All seven steps of the original design are built and tested: the file format, reads and writes, cursors, delete with merge, page reuse, the memory budget, and crash tests with fuzzing. The suite has 169 tests (188 in the build with the crash sweeps) and passes on macOS arm64 and on Linux arm64 and amd64.
 
-- **Releases** are annotated tags, from `v0.1.0` (the first) through `v0.1.1` and `v0.1.2`; each tag's message is its release notes. CI runs the suite on Linux (`ubuntu-latest`) on every push to `main` and every pull request; macOS is tested locally.
-- **The file format is version 1** (`kv.VERSION`), as in every release so far, and there is no migration path to any later version. The rule: `kv.VERSION` is raised exactly when the file's bytes — meta page, page and tree layout, the overflow and free-list runs — change meaning, or a reader stops accepting bytes it accepted; never otherwise. So a release that changes only the API, what is held in memory or performance leaves it where it was, and a patch release never raises it. A build opens only files of its own version (a file of another is `.Corrupted`). An application keeping a file across releases compares `kv.VERSION`, not the tag: `#assert(kv.VERSION == 1)` beside the pin fails the build on a bump that changes the format. The doc comment on `VERSION` (`kv/types.odin`) lists every structure it covers.
+- **Releases** are annotated tags; each tag's message is its release notes. `v0.1.0` was the first and `v0.1.1` and `v0.1.2` patches on it. `v0.2.0` is the first to change the API: `kv.Error` gained `.Version_Mismatch`, so a `switch` on `kv.Error` that names every value stops compiling until it handles the new one. No release has changed the file format. CI runs the suite on Linux (`ubuntu-latest`) on every push to `main` and every pull request; macOS is tested locally.
+- **The file format is version 1** (`kv.VERSION`), as in every release so far, and there is no migration path to any later version. The rule: `kv.VERSION` is raised exactly when the file's bytes — meta page, page and tree layout, the overflow and free-list runs — change meaning, or a reader stops accepting bytes it accepted; never otherwise. So a release that changes only the API, what is held in memory or performance leaves it where it was, and a patch release never raises it. A build opens only files of its own version: if either meta page carries another version (with its magic and a checksum that holds), `env_open` returns `.Version_Mismatch`, whatever the other meta page holds, and changes nothing in the file, while a damaged file is `.Corrupted`; so an application can tell a file to migrate from one to restore. A release that raises `kv.VERSION` refuses older files the same way and never writes to them: no release leaves a file with meta pages of two versions, which releases before `v0.2.0` would open at the older commit. An application keeping a file across releases compares `kv.VERSION`, not the tag: `#assert(kv.VERSION == 1)` beside the pin fails the build on a bump that changes the format. The doc comment on `VERSION` (`kv/types.odin`) lists every structure it covers.
 - **Platforms:** macOS (development) and Linux (production), 64-bit only. There is no Windows support.
 - **Toolchain:** Odin `dev-2026-10`.
 
@@ -130,7 +130,8 @@ Every fallible call returns a `kv.Error`, an enum whose zero value is `.None`, s
 | `Locked` | The file is already open, in this process or another. |
 | `Invalid_Argument` | An option out of range (page size, chunk size, budgets). |
 | `Out_Of_Memory` | The environment's own memory, or the dirty-page pool, couldn't be allocated. |
-| `Corrupted` | The file has no valid meta page, or a structure failed validation at open. |
+| `Corrupted` | The file has no valid meta page, or a structure failed validation at open: damage. |
+| `Version_Mismatch` | The file is of another format version (`kv.VERSION`): a meta page with a valid checksum carries another version. Nothing in the file was changed; migrate it. |
 | `Io` | A system call failed. |
 | `Poisoned` | An earlier commit failed at or after its first sync; see below. |
 | `Unsupported` | `env_resident_check` on macOS. |
@@ -192,13 +193,14 @@ A commit:
 2. writes the other of the two meta pages, checksummed, then syncs again;
 3. publishes the new snapshot to readers.
 
-A sync is `F_FULLFSYNC` on macOS and `fdatasync` on Linux. At open, the valid meta page with the higher transaction id wins, and a bad checksum discards a meta page. There is no log to replay.
+A sync is `F_FULLFSYNC` on macOS and `fdatasync` on Linux. At open, the valid meta page with the higher transaction id wins, and a bad checksum discards a meta page; a meta page of another format version refuses the open (`.Version_Mismatch`). There is no log to replay.
 
 **What is tested.** A test-only hook records every write, sync and truncate the store makes; crash images are then built from that journal and opened with the real `env_open`.
 - **Process kill:** at every I/O cut point of five workloads (a plain commit; a commit that spills, writes overflow values and a multi-page free list and grows the file; deletes that merge pages; commits that reuse pages; creating a file), the file reopens at exactly the last commit or the next one, and then passes a full structural check and takes another commit.
 - **Power loss:** writes after the last sync lost, torn at 512-byte sectors, or kept in any subset. Every image opens at the last synced commit, or the next one only if its meta page is whole.
 - **A damaged newest meta page** falls back to the previous commit.
 - **A real `SIGKILL`** of a process committing with real syncs is tested too.
+- **Files of earlier releases:** a file written by `v0.1.2` (a two-level tree, overflow values and a free list) is kept under `tests/fixtures`; every build opens it, checks it entry by entry and structurally, writes to it and reopens it.
 
 **If a commit's sync fails,** the environment is **poisoned**: every later write transaction returns `.Poisoned`, while reads carry on at the last commit this process published. Close and reopen the environment to recover; the open finds whichever commit is durable. Writing on would be unsafe, because the file may hold a meta page that points at pages this process still counts as free. LMDB's `MDB_PANIC` exists for the same reason. A failure before the first sync doesn't poison: those pages are unreferenced, and the environment carries on as if the transaction had been aborted.
 

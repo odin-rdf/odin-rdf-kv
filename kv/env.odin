@@ -190,6 +190,12 @@ Creation makes the sizing durable before writing a meta page, so the one
 image of creation that stays Corrupted is a power loss that tore a meta
 write with neither meta page whole. Whether that can happen depends on
 whether a sector write can tear, which is still open (KV-T-0038).
+
+A file of another format version is Version_Mismatch, not Corrupted: if
+either meta page carries MAGIC, a valid checksum and a version other than
+VERSION, the open is refused whatever the other meta page holds, and
+nothing in the file is changed. A meta page that fails its checksum is
+damage and is passed over, as before (see VERSION).
 */
 env_open :: proc(path: string, options := Options{}, allocator := context.allocator) -> (env: ^Env, err: Error) {
 	page_size := options.page_size if options.page_size != 0 else DEFAULT_PAGE_SIZE
@@ -245,15 +251,15 @@ env_open :: proc(path: string, options := Options{}, allocator := context.alloca
 	// Both meta pages, at whatever page size meta_choose tries, and the
 	// two pages of the new-file check, are in chunk 0.
 	chunk_touch(e, 0)
-	meta, meta_page_size, found := meta_choose(base[:file_size])
-	if !found && file_size == 2 * i64(page_size) && mem.check_zero(base[:file_size]) {
+	meta, meta_page_size, meta_err := meta_choose(base[:file_size])
+	if meta_err == .Corrupted && file_size == 2 * i64(page_size) && mem.check_zero(base[:file_size]) {
 		// A creation that crashed before either meta page reached the
 		// file (D6). The map is shared, so it sees the pages written.
 		init_meta_pages(fd, page_size) or_return
-		meta, meta_page_size, found = meta_choose(base[:file_size])
+		meta, meta_page_size, meta_err = meta_choose(base[:file_size])
 	}
-	if !found {
-		return nil, .Corrupted
+	if meta_err != .None {
+		return nil, meta_err
 	}
 	e.page_size = meta_page_size
 	e.snapshot = snapshot_from_meta(meta)
@@ -480,37 +486,62 @@ init_meta_pages :: proc(fd: posix.FD, page_size: int) -> Error {
 
 // Picks the valid meta page with the highest txn_id, preferring page 0 on a
 // tie. `file` is the mapped file, so nothing past its end is touched.
+// Returns Version_Mismatch if a meta page it reads is of another format
+// version, whatever the other one holds, and Corrupted if neither is valid.
 @(private = "file")
-meta_choose :: proc(file: []byte) -> (meta: Meta, page_size: int, found: bool) {
+meta_choose :: proc(file: []byte) -> (meta: Meta, page_size: int, err: Error) {
 	// Page 0 is at offset 0 whatever the page size, and a valid meta page
 	// tells us where page 1 is. If page 0 is damaged, try every page size.
-	meta0, ok0 := meta_read(file, 0, -1)
+	meta0, read0 := meta_read(file, 0, -1)
+	if read0 == .Other_Version {
+		return {}, 0, .Version_Mismatch
+	}
+	ok0 := read0 == .Valid
 	page_sizes: []int = {int(meta0.page_size)} if ok0 else {4096, 8192, 16384, 32768}
 
 	for size in page_sizes {
-		meta1, ok1 := meta_read(file, 1, size)
-		if !ok1 {
+		meta1, read1 := meta_read(file, 1, size)
+		switch read1 {
+		case .Other_Version:
+			return {}, 0, .Version_Mismatch
+		case .Damaged:
 			continue
+		case .Valid:
 		}
 		if ok0 && meta0.txn_id >= meta1.txn_id {
-			return meta0, size, true
+			return meta0, size, .None
 		}
-		return meta1, size, true
+		return meta1, size, .None
 	}
 	if ok0 {
-		return meta0, int(meta0.page_size), true
+		return meta0, int(meta0.page_size), .None
 	}
-	return {}, 0, false
+	return {}, 0, .Corrupted
+}
+
+// What meta_read found on a meta page.
+@(private = "file")
+Meta_Read :: enum {
+	// A meta page of this format version, whole and consistent.
+	Valid,
+	// No meta page this build can use: no MAGIC, a checksum that fails, or
+	// a field out of range. Passed over.
+	Damaged,
+	// MAGIC and a valid checksum, with a version other than VERSION: a meta
+	// page written by a build of another format version. Only MAGIC, the
+	// version and the checksum are read, the four things VERSION's doc
+	// comment says no version moves.
+	Other_Version,
 }
 
 // Reads and validates meta page `slot`. With `page_size` of -1, the page size
 // recorded in the meta itself is used (only meaningful for slot 0).
 @(private = "file")
-meta_read :: proc(file: []byte, slot: int, page_size: int) -> (meta: Meta, ok: bool) {
+meta_read :: proc(file: []byte, slot: int, page_size: int) -> (meta: Meta, read: Meta_Read) {
 	prefix_size := size_of(Meta_Page_Prefix)
 	offset := slot * page_size if slot > 0 else 0
 	if offset + prefix_size > len(file) {
-		return {}, false
+		return {}, .Damaged
 	}
 
 	// Copy before validating, so the checks and the caller see the same bytes.
@@ -518,26 +549,28 @@ meta_read :: proc(file: []byte, slot: int, page_size: int) -> (meta: Meta, ok: b
 	mem.copy_non_overlapping(&prefix, raw_data(file[offset:]), prefix_size)
 	meta = prefix.meta
 
-	if meta.magic != MAGIC || meta.version != VERSION {
-		return {}, false
+	// The checksum covers the version, so a damaged version field fails it
+	// and is damage, not another version.
+	if meta.magic != MAGIC || u64(meta.checksum) != meta_checksum(&meta) {
+		return {}, .Damaged
 	}
-	if u64(meta.checksum) != meta_checksum(&meta) {
-		return {}, false
+	if meta.version != VERSION {
+		return {}, .Other_Version
 	}
 	size := int(meta.page_size)
 	if !page_size_valid(size) || (page_size != -1 && size != page_size) {
-		return {}, false
+		return {}, .Damaged
 	}
 	if prefix.header.pgno != u64le(slot) || prefix.header.flags & PAGE_META == 0 {
-		return {}, false
+		return {}, .Damaged
 	}
 	// The whole meta page, and every page the meta refers to, must be in the
 	// file. Compare page counts so a huge last_pgno can't overflow.
 	if offset + size > len(file) || u64(meta.last_pgno) >= u64(len(file) / size) {
-		return {}, false
+		return {}, .Damaged
 	}
 	if meta.last_pgno < 1 || meta.root > meta.last_pgno || (meta.root == 0) != (meta.depth == 0) {
-		return {}, false
+		return {}, .Damaged
 	}
 	// The free-list run too, at the least length its records need. Bounding
 	// the count by the file first keeps the size computation from
@@ -545,14 +578,14 @@ meta_read :: proc(file: []byte, slot: int, page_size: int) -> (meta: Meta, ok: b
 	// is loaded.
 	if meta.freelist_pgno != 0 {
 		if meta.freelist_pgno < 2 || u64(meta.freelist_count) > u64(len(file) / size_of(Free_Record)) {
-			return {}, false
+			return {}, .Damaged
 		}
 		run_pages := freelist_run_pages(size, int(meta.freelist_count))
 		if u64(meta.freelist_pgno) + u64(run_pages) - 1 > u64(meta.last_pgno) {
-			return {}, false
+			return {}, .Damaged
 		}
 	}
-	return meta, true
+	return meta, .Valid
 }
 
 @(private = "file")

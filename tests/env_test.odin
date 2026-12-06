@@ -220,38 +220,130 @@ test_env_writes_version :: proc(t: ^testing.T) {
 	}
 }
 
-// env_open takes a meta page of kv.VERSION and no other. The meta pages below
-// have valid checksums, so the version alone is what is refused: a meta page
-// of another version is passed over as a damaged one is, and a file with no
-// meta page of this version is Corrupted.
+// Writes meta page `slot` straight to the file, with a page header and a
+// checksum over `meta` as given, without opening the database: a file with a
+// meta page of another version doesn't open.
+write_meta_raw :: proc(t: ^testing.T, path: string, slot: int, meta: kv.Meta, page_size := kv.DEFAULT_PAGE_SIZE) {
+	buf: Page_Buf
+	header := (^kv.Page_Header)(&buf.bytes[0])
+	header.pgno = u64le(slot)
+	header.flags = kv.PAGE_META
+	m := kv.page_meta(buf.bytes[:])
+	m^ = meta
+	m.checksum = u64le(kv.meta_checksum(m))
+
+	fd, err := kv.os_open(path, create = false)
+	testing.expect_value(t, err, kv.Error.None)
+	defer kv.os_close(fd)
+	testing.expect_value(t, kv.os_pwrite(fd, buf.bytes[:kv.META_OFFSET + size_of(kv.Meta)], i64(slot * page_size)), kv.Error.None)
+}
+
+// Flips one byte of the `version` field of a meta page, which invalidates its
+// checksum. The database must be closed.
+corrupt_meta_version :: proc(t: ^testing.T, path: string, slot: int) {
+	offset := i64(slot * kv.DEFAULT_PAGE_SIZE + kv.META_OFFSET + int(offset_of(kv.Meta, version)))
+	fd, err := kv.os_open(path, create = false)
+	testing.expect_value(t, err, kv.Error.None)
+	defer kv.os_close(fd)
+
+	b: [1]byte
+	testing.expect_value(t, kv.os_pread(fd, b[:], offset), kv.Error.None)
+	b[0] ~= 0x02
+	testing.expect_value(t, kv.os_pwrite(fd, b[:], offset), kv.Error.None)
+}
+
+// The whole file (temp allocator).
+read_file :: proc(t: ^testing.T, path: string) -> []byte {
+	fd, err := kv.os_open(path, create = false)
+	testing.expect_value(t, err, kv.Error.None)
+	defer kv.os_close(fd)
+	size, size_err := kv.os_file_size(fd)
+	testing.expect_value(t, size_err, kv.Error.None)
+	buf := make([]byte, size, context.temp_allocator)
+	testing.expect_value(t, kv.os_pread(fd, buf, 0), kv.Error.None)
+	return buf
+}
+
+// env_open refuses the file with Version_Mismatch, and leaves it as it was.
+expect_version_mismatch :: proc(t: ^testing.T, path: string, what: string, loc := #caller_location) {
+	before := read_file(t, path)
+	env, err := kv.env_open(path)
+	if err == .None {
+		kv.env_close(env)
+	}
+	testing.expectf(t, err == .Version_Mismatch, "%s: env_open returned %v, want Version_Mismatch", what, err, loc = loc)
+	testing.expectf(t, slice.equal(before, read_file(t, path)), "%s: the refused open changed the file", what, loc = loc)
+}
+
+// env_open refuses a file with a meta page of another format version with
+// Version_Mismatch, not Corrupted: whichever meta page carries it, whether it
+// is the newer or the older, and whatever the other holds. The meta pages of
+// another version below have valid checksums, so the version alone is what
+// is refused. A meta page whose checksum fails is still damage, passed over
+// whatever its version field says.
 @(test)
 test_env_refuses_other_version :: proc(t: ^testing.T) {
 	dir := temp_dir_create(t)
-	defer temp_dir_destroy(&dir, "below.db", "above.db")
+	defer temp_dir_destroy(&dir, "below.db", "above.db", "probe.db")
+
+	other :: proc(version: u32, txn_id: u64, page_size := kv.DEFAULT_PAGE_SIZE) -> kv.Meta {
+		meta := make_meta(txn_id, entries = txn_id, page_size = page_size)
+		meta.version = u32le(version)
+		return meta
+	}
 
 	versions := [2]u32{kv.VERSION - 1, kv.VERSION + 1}
 	names := [2]string{"below.db", "above.db"}
 	for version, i in versions {
 		path := strings.clone(temp_dir_file(dir, names[i]), context.temp_allocator)
-		newer := make_meta(2, entries = 2)
-		newer.version = u32le(version)
+		write_metas(t, path, make_meta(1, entries = 1), make_meta(1, entries = 1))
 
-		// Only the newer meta page is of the other version: the open is at
-		// the older one.
-		write_metas(t, path, newer, make_meta(1, entries = 1))
+		// One commit by a build of the other version, on a file of this one:
+		// the newer meta page is of the other version, on either page.
+		write_meta_raw(t, path, 0, other(version, 2))
+		write_meta_raw(t, path, 1, make_meta(1, entries = 1))
+		expect_version_mismatch(t, path, fmt.tprintf("version %d on the newer meta page 0", version))
+		write_meta_raw(t, path, 0, make_meta(1, entries = 1))
+		write_meta_raw(t, path, 1, other(version, 2))
+		expect_version_mismatch(t, path, fmt.tprintf("version %d on the newer meta page 1", version))
+
+		// The meta page of the other version is the older one.
+		write_meta_raw(t, path, 0, make_meta(3, entries = 3))
+		write_meta_raw(t, path, 1, other(version, 2))
+		expect_version_mismatch(t, path, fmt.tprintf("version %d on the older meta page 1", version))
+		write_meta_raw(t, path, 0, other(version, 2))
+		write_meta_raw(t, path, 1, make_meta(3, entries = 3))
+		expect_version_mismatch(t, path, fmt.tprintf("version %d on the older meta page 0", version))
+
+		// A file wholly of the other version.
+		write_meta_raw(t, path, 0, other(version, 2))
+		write_meta_raw(t, path, 1, other(version, 1))
+		expect_version_mismatch(t, path, fmt.tprintf("version %d on both meta pages", version))
+
+		// Damage is not a version. A meta page of the other version whose
+		// checksum fails is passed over, and so is one of this version whose
+		// version field is damaged: the open is at the other page.
+		write_meta_raw(t, path, 0, other(version, 2))
+		write_meta_raw(t, path, 1, make_meta(1, entries = 1))
+		corrupt_meta(t, path, 0)
 		snap, _ := reopen_snapshot(t, path)
-		testing.expectf(t, snap.txn_id == 1 && snap.entries == 1, "version %d on meta page 0 only: opened at txn %d", version, snap.txn_id)
+		testing.expectf(t, snap.txn_id == 1 && snap.entries == 1, "version %d on a damaged meta page 0: opened at txn %d", version, snap.txn_id)
 
-		// Both are: nothing opens.
-		older := make_meta(1, entries = 1)
-		older.version = u32le(version)
-		write_metas(t, path, newer, older)
-		env, err := kv.env_open(path)
-		if err == .None {
-			kv.env_close(env)
-		}
-		testing.expectf(t, err == .Corrupted, "version %d on both meta pages: env_open returned %v, want Corrupted", version, err)
+		write_meta_raw(t, path, 0, make_meta(2, entries = 2))
+		write_meta_raw(t, path, 1, make_meta(1, entries = 1))
+		corrupt_meta_version(t, path, 0)
+		snap, _ = reopen_snapshot(t, path)
+		testing.expectf(t, snap.txn_id == 1 && snap.entries == 1, "a damaged version field on meta page 0: opened at txn %d", snap.txn_id)
 	}
+
+	// With page 0 damaged, page 1 is found by probing the page size; a meta
+	// page of another version found there refuses the open too.
+	page_size := 16384
+	path := strings.clone(temp_dir_file(dir, "probe.db"), context.temp_allocator)
+	write_metas(t, path, make_meta(2, page_size = page_size), make_meta(1, page_size = page_size), {page_size = page_size})
+	write_meta_raw(t, path, 1, other(kv.VERSION + 1, 1, page_size), page_size)
+	corrupt_meta(t, path, 0, page_size)
+	expect_version_mismatch(t, path, "page 0 damaged, another version on page 1 at 16 KiB pages")
 }
 
 @(test)
