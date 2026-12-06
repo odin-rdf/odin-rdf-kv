@@ -183,6 +183,77 @@ test_env_bad_magic :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, kv.Error.Corrupted)
 }
 
+// Raising kv.VERSION is a format change, under the rule in its doc comment
+// (kv/types.odin). Change this line only together with one.
+#assert(kv.VERSION == 1)
+
+// Creation and every commit write kv.VERSION into the meta pages.
+@(test)
+test_env_writes_version :: proc(t: ^testing.T) {
+	dir := temp_dir_create(t)
+	defer temp_dir_destroy(&dir, DB)
+	path := temp_dir_file(dir, DB)
+
+	env, err := kv.env_open(path)
+	testing.expect_value(t, err, kv.Error.None)
+	if err != .None {
+		return
+	}
+	defer kv.env_close(env)
+
+	for slot in 0 ..< 2 {
+		meta, valid := read_meta(t, env, slot)
+		testing.expectf(t, valid, "meta page %d not valid after creation", slot)
+		testing.expectf(t, meta.version == kv.VERSION, "meta page %d after creation: version %d, want %d", slot, meta.version, kv.VERSION)
+	}
+
+	// Commits 1 and 2 write meta pages 1 and 0.
+	for txn_id in 1 ..= 2 {
+		entry := []Entry{{key = transmute([]byte)fmt.tprintf("k%d", txn_id), value = transmute([]byte)string("v")}}
+		if !commit_entries(t, env, entry) {
+			return
+		}
+		slot := txn_id & 1
+		meta, valid := read_meta(t, env, slot)
+		testing.expectf(t, valid && meta.txn_id == u64le(txn_id), "meta page %d after commit %d: valid %v, txn_id %d", slot, txn_id, valid, meta.txn_id)
+		testing.expectf(t, meta.version == kv.VERSION, "meta page %d after commit %d: version %d, want %d", slot, txn_id, meta.version, kv.VERSION)
+	}
+}
+
+// env_open takes a meta page of kv.VERSION and no other. The meta pages below
+// have valid checksums, so the version alone is what is refused: a meta page
+// of another version is passed over as a damaged one is, and a file with no
+// meta page of this version is Corrupted.
+@(test)
+test_env_refuses_other_version :: proc(t: ^testing.T) {
+	dir := temp_dir_create(t)
+	defer temp_dir_destroy(&dir, "below.db", "above.db")
+
+	versions := [2]u32{kv.VERSION - 1, kv.VERSION + 1}
+	names := [2]string{"below.db", "above.db"}
+	for version, i in versions {
+		path := strings.clone(temp_dir_file(dir, names[i]), context.temp_allocator)
+		newer := make_meta(2, entries = 2)
+		newer.version = u32le(version)
+
+		// Only the newer meta page is of the other version: the open is at
+		// the older one.
+		write_metas(t, path, newer, make_meta(1, entries = 1))
+		snap, _ := reopen_snapshot(t, path)
+		testing.expectf(t, snap.txn_id == 1 && snap.entries == 1, "version %d on meta page 0 only: opened at txn %d", version, snap.txn_id)
+
+		// Both are: nothing opens.
+		older := make_meta(1, entries = 1)
+		older.version = u32le(version)
+		write_metas(t, path, newer, older)
+		env, err := kv.env_open(path)
+		if err == .None {
+			kv.env_close(env)
+		}
+		testing.expectf(t, err == .Corrupted, "version %d on both meta pages: env_open returned %v, want Corrupted", version, err)
+	}
+}
+
 @(test)
 test_env_not_a_database :: proc(t: ^testing.T) {
 	dir := temp_dir_create(t)

@@ -13,10 +13,10 @@ What sets it apart is that **the store limits its own memory**. It is built to r
 
 ## Status
 
-All seven steps of the original design are built and tested: the file format, reads and writes, cursors, delete with merge, page reuse, the memory budget, and crash tests with fuzzing. The suite has 165 tests (184 in the build with the crash sweeps) and passes on macOS arm64 and on Linux arm64 and amd64.
+All seven steps of the original design are built and tested: the file format, reads and writes, cursors, delete with merge, page reuse, the memory budget, and crash tests with fuzzing. The suite has 168 tests (187 in the build with the crash sweeps) and passes on macOS arm64 and on Linux arm64 and amd64.
 
-- **No release is tagged yet.** CI runs the suite on Linux (`ubuntu-latest`) on every push to `main` and every pull request; macOS is tested locally.
-- **The file format is version 1**, and there is no migration path to any later version.
+- **Releases** are annotated tags, from `v0.1.0` (the first) through `v0.1.1` and `v0.1.2`; each tag's message is its release notes. CI runs the suite on Linux (`ubuntu-latest`) on every push to `main` and every pull request; macOS is tested locally.
+- **The file format is version 1** (`kv.VERSION`), as in every release so far, and there is no migration path to any later version. The rule: `kv.VERSION` is raised exactly when the file's bytes — meta page, page and tree layout, the overflow and free-list runs — change meaning, or a reader stops accepting bytes it accepted; never otherwise. So a release that changes only the API, what is held in memory or performance leaves it where it was, and a patch release never raises it. A build opens only files of its own version (a file of another is `.Corrupted`). An application keeping a file across releases compares `kv.VERSION`, not the tag: `#assert(kv.VERSION == 1)` beside the pin fails the build on a bump that changes the format. The doc comment on `VERSION` (`kv/types.odin`) lists every structure it covers.
 - **Platforms:** macOS (development) and Linux (production), 64-bit only. There is no Windows support.
 - **Toolchain:** Odin `dev-2026-10`.
 
